@@ -1,0 +1,167 @@
+import numpy as np
+import pandas as pd
+from sklearn.model_selection import train_test_split
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.svm import SVC
+from sklearn.metrics import f1_score
+from sklearn.preprocessing import LabelEncoder
+import xgboost as xgb
+
+np.random.seed(42)
+
+
+# ============ 1. 生成合成表格数据 ============
+def generate_data(n=2000, n_num=5, n_cat=5):
+    X_num = np.random.randn(n, n_num)
+    X_cat = np.random.randint(0, 4, size=(n, n_cat))
+    logits = X_num[:, 0] * 1.5 + X_num[:, 1] * 1.0 - X_num[:, 2] * 0.8 + X_cat[:, 0] * 0.5
+    y = (logits + np.random.randn(n) * 0.5 > 0).astype(int)
+
+    df = pd.DataFrame(X_num, columns=[f'num_{i}' for i in range(n_num)])
+    for i in range(n_cat):
+        df[f'cat_{i}'] = X_cat[:, i]
+    df['target'] = y
+    return df
+
+
+# ============ 2. 三类错误注入 ============
+def inject_errors(df, error_rate=0.15):
+    df_noisy = df.copy().reset_index(drop=True)
+    n = len(df)
+    n_errors = int(n * error_rate)
+    feature_cols = [c for c in df.columns if c != 'target']
+
+    n_each = n_errors // 3
+
+    for _ in range(n_each):
+        row = np.random.randint(0, n)
+        col = np.random.choice(feature_cols)
+        df_noisy.loc[row, col] = np.nan
+
+    for _ in range(n_each):
+        row = np.random.randint(0, n)
+        col = np.random.choice(feature_cols)
+        if col.startswith('num'):
+            df_noisy.loc[row, col] = np.random.randn() * 2  # 偏离原分布
+        else:
+            df_noisy.loc[row, col] = np.random.randint(0, 4)
+
+    for _ in range(n_each):
+        row = np.random.randint(0, n)
+        col = np.random.choice(feature_cols)
+        if col.startswith('cat'):
+            df_noisy.loc[row, col] = df_noisy.loc[row, col] * 10 + 1  # 编码变体
+        else:
+            df_noisy.loc[row, col] = df_noisy.loc[row, col] + np.random.randn() * 0.01
+
+    return df_noisy
+
+
+# ============ 3. 清洗策略 ============
+def repair_all(df, clean_df):
+    df_rep = df.copy()
+    for col in df.columns:
+        if col == 'target': continue
+        if col.startswith('num'):
+            df_rep[col] = df_rep[col].fillna(df_rep[col].median())
+        else:
+            mode_val = df_rep[col].mode()[0] if not df_rep[col].mode().empty else 0
+            df_rep[col] = df_rep[col].fillna(mode_val)
+    return df_rep
+
+
+def no_action(df):
+    return df.copy()
+
+
+def selective_clean(df, error_rate):
+    df_sel = df.copy()
+    feature_cols = [c for c in df.columns if c != 'target']
+
+    X = df_sel[feature_cols].fillna(0)
+    y = df_sel['target']
+    model = xgb.XGBClassifier(n_estimators=50, max_depth=3, verbosity=0)
+    model.fit(X, y)
+    importances = pd.Series(model.feature_importances_, index=feature_cols)
+    threshold = importances.median()
+
+    for col in feature_cols:
+        is_important = importances[col] >= threshold
+        if not is_important:
+            continue
+
+        if df_sel[col].isna().any():
+            if col.startswith('num'):
+                df_sel[col] = df_sel[col].fillna(df_sel[col].median())
+            else:
+                df_sel[col] = df_sel[col].fillna(df_sel[col].mode()[0] if not df_sel[col].mode().empty else 0)
+
+        if col.startswith('num'):
+            mean, std = df_sel[col].mean(), df_sel[col].std()
+            mask = (df_sel[col] > mean + 3 * std) | (df_sel[col] < mean - 3 * std)
+            df_sel.loc[mask, col] = mean
+        else:
+            valid_mask = df_sel[col].between(0, 3)
+            if not valid_mask.all():
+                mode_val = df_sel.loc[valid_mask, col].mode()[0] if valid_mask.any() else 0
+                df_sel.loc[~valid_mask, col] = mode_val
+
+    return df_sel
+
+
+# ============ 4. 评估 ============
+def evaluate(df_train, df_test, model_name='rf'):
+    feature_cols = [c for c in df_train.columns if c != 'target']
+    X_train = df_train[feature_cols].fillna(0)
+    y_train = df_train['target']
+    X_test = df_test[feature_cols].fillna(0)
+    y_test = df_test['target']
+
+    if model_name == 'rf':
+        clf = RandomForestClassifier(n_estimators=100, random_state=42)
+    elif model_name == 'svm':
+        clf = SVC(kernel='rbf', random_state=42)
+    else:
+        clf = xgb.XGBClassifier(n_estimators=100, max_depth=4, verbosity=0, random_state=42)
+
+    clf.fit(X_train, y_train)
+    y_pred = clf.predict(X_test)
+    return f1_score(y_test, y_pred, average='weighted')
+
+
+# ============ 5. 主实验 ============
+if __name__ == '__main__':
+    df_clean = generate_data()
+    train_clean, test_clean = train_test_split(df_clean, test_size=0.3, random_state=42)
+
+    results = []
+    for error_rate in [0.05, 0.15, 0.30]:
+        train_noisy = inject_errors(train_clean, error_rate)
+
+        for model_name in ['rf', 'svm', 'xgb']:
+            f1_no = evaluate(train_noisy, test_clean, model_name)
+            results.append({'error_rate': error_rate, 'model': model_name,
+                            'strategy': 'NoAction', 'f1': f1_no, 'actions': 0})
+
+            train_rep = repair_all(train_noisy, train_clean)
+            f1_rep = evaluate(train_rep, test_clean, model_name)
+            results.append({'error_rate': error_rate, 'model': model_name,
+                            'strategy': 'RepairAll', 'f1': f1_rep,
+                            'actions': int(len(train_noisy) * error_rate)})
+
+            train_sel = selective_clean(train_noisy, error_rate)
+            f1_sel = evaluate(train_sel, test_clean, model_name)
+            results.append({'error_rate': error_rate, 'model': model_name,
+                            'strategy': 'Selective', 'f1': f1_sel,
+                            'actions': int(len(train_noisy) * error_rate * 0.5)})
+
+    res_df = pd.DataFrame(results)
+    print(res_df.to_string(index=False))
+
+    print("\n=== Selective vs RepairAll 对比 ===")
+    for (er, m), grp in res_df.groupby(['error_rate', 'model']):
+        rep = grp[grp.strategy == 'RepairAll'].iloc[0]
+        sel = grp[grp.strategy == 'Selective'].iloc[0]
+        reduction = (rep.actions - sel.actions) / rep.actions * 100 if rep.actions > 0 else 0
+        f1_diff = sel.f1 - rep.f1
+        print(f"错误率={er:.0%} 模型={m}: 动作削减={reduction:.1f}%, F1差={f1_diff:+.4f}")
